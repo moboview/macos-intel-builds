@@ -9,8 +9,9 @@ APP="${HERMES_APP_PATH:-/Applications/Hermes.app}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_REPO="${HERMES_REPO:-$HERMES_HOME/hermes-agent}"
 HERMES_INTEL_REPO="${HERMES_INTEL_REPO:-moboview/macos-intel-builds}"
-FEED_URL="${HERMES_INTEL_FEED_URL:-https://github.com/${HERMES_INTEL_REPO}/releases/download/hermes-latest/hermes-stable-mac-x64.json}"
-UPSTREAM_API="${HERMES_UPSTREAM_LATEST_API:-https://api.github.com/repos/NousResearch/hermes-agent/releases/latest}"
+HERMES_UPSTREAM_REPO="${HERMES_UPSTREAM_REPO:-NousResearch/hermes-agent}"
+CHANNEL="${HERMES_INTEL_CHANNEL:-stable}"
+CUSTOM_FEED_URL="${HERMES_INTEL_FEED_URL:-}"
 CACHE="${HERMES_INTEL_CACHE:-$HOME/Library/Caches/hermes-intel-update}"
 LOG="${HERMES_INTEL_LOG:-$HOME/.hermes-intel-update.log}"
 
@@ -27,17 +28,31 @@ usage() {
 Usage: hermes-intel-update [options]
 
 Options:
-  --check       Check remote Intel release feed vs local Hermes.app and backend
-  --check-idle  Check whether local Hermes gateway is idle (exit 0=idle, 2=busy)
-  --force       Reinstall even when local version/commit matches remote manifest
-  --force-busy  Proceed even if an active gateway turn is detected
-  --sign-only   Re-sign $HERMES_APP_PATH (default /Applications/Hermes.app) and verify
-  -h, --help    Show this help
+  --channel <name>  Release channel to track: stable (default) or main
+  --check           Check remote Intel release feed vs local Hermes.app and backend
+  --check-idle      Check whether local Hermes gateway is idle (exit 0=idle, 2=busy)
+  --force           Reinstall even when local version/commit matches or leads remote manifest
+  --force-busy      Proceed even if an active gateway turn is detected
+  --sign-only       Re-sign $HERMES_APP_PATH (default /Applications/Hermes.app) and verify
+  -h, --help        Show this help
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --channel)
+      if [ $# -lt 2 ]; then
+        echo "Missing argument for --channel" >&2
+        usage >&2
+        exit 2
+      fi
+      CHANNEL="$2"
+      shift 2
+      ;;
+    --channel=*)
+      CHANNEL="${1#--channel=}"
+      shift
+      ;;
     --check) CHECK_ONLY=1; shift ;;
     --check-idle) CHECK_IDLE_ONLY=1; shift ;;
     --force) FORCE=1; shift ;;
@@ -47,6 +62,22 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+case "$CHANNEL" in
+  stable|main) ;;
+  *)
+    echo "Unsupported channel '$CHANNEL' (expected 'stable' or 'main')" >&2
+    exit 2
+    ;;
+esac
+
+FEED_ASSET="hermes-${CHANNEL}-mac-x64.json"
+FEED_URL="${CUSTOM_FEED_URL:-https://github.com/${HERMES_INTEL_REPO}/releases/download/hermes-latest/${FEED_ASSET}}"
+if [ "$CHANNEL" = "stable" ]; then
+  UPSTREAM_API="${HERMES_UPSTREAM_LATEST_API:-https://api.github.com/repos/${HERMES_UPSTREAM_REPO}/releases/latest}"
+else
+  UPSTREAM_API="${HERMES_UPSTREAM_MAIN_API:-https://api.github.com/repos/${HERMES_UPSTREAM_REPO}/commits/main}"
+fi
 
 mkdir -p "$CACHE"
 touch "$LOG" 2>/dev/null || true
@@ -471,11 +502,60 @@ fetch_manifest() {
     return 0
   fi
   if command -v gh >/dev/null 2>&1; then
-    if gh release download hermes-latest -R "$HERMES_INTEL_REPO" -p hermes-stable-mac-x64.json -O "$dest" --clobber >/dev/null 2>&1; then
+    if gh release download hermes-latest -R "$HERMES_INTEL_REPO" -p "$FEED_ASSET" -O "$dest" --clobber >/dev/null 2>&1; then
       return 0
     fi
   fi
   return 1
+}
+
+# Checks whether <current_commit> already contains <target_commit> (same commit or ancestor).
+# Returns 0=contained/ahead, 1=not contained, 2=could not determine.
+commit_contains_target() {
+  local target_commit="$1"
+  local current_commit="$2"
+  if [ -z "$target_commit" ] || [ -z "$current_commit" ]; then
+    return 2
+  fi
+  if [ "$target_commit" = "$current_commit" ]; then
+    return 0
+  fi
+  if [ -d "$HERMES_REPO/.git" ] &&
+     git -C "$HERMES_REPO" cat-file -e "${target_commit}^{commit}" >/dev/null 2>&1 &&
+     git -C "$HERMES_REPO" cat-file -e "${current_commit}^{commit}" >/dev/null 2>&1; then
+    if git -C "$HERMES_REPO" merge-base --is-ancestor "$target_commit" "$current_commit" >/dev/null 2>&1; then
+      return 0
+    fi
+    return 1
+  fi
+
+  /usr/bin/python3 - "$HERMES_UPSTREAM_REPO" "$target_commit" "$current_commit" <<'PY'
+import json
+import sys
+import urllib.request
+
+repo, target, current = sys.argv[1], sys.argv[2], sys.argv[3]
+url = f"https://api.github.com/repos/{repo}/compare/{target}...{current}"
+req = urllib.request.Request(
+    url,
+    headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "macos-intel-builds/1.0",
+    },
+)
+try:
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+except Exception:
+    sys.exit(2)
+
+status = data.get("status")
+if status in ("ahead", "identical"):
+    sys.exit(0)
+if isinstance(status, str):
+    sys.exit(1)
+sys.exit(2)
+PY
 }
 
 download_release_asset() {
@@ -560,14 +640,15 @@ if [ "$CHECK_ONLY" -eq 0 ]; then
   fi
 fi
 
-manifest="$CACHE/hermes-stable-mac-x64.json"
+manifest="$CACHE/$FEED_ASSET"
 if ! fetch_manifest "$manifest"; then
-  log "拉取 Intel feed 失败：$FEED_URL"
+  log "拉取 Intel feed ($CHANNEL) 失败：$FEED_URL"
   exit 0
 fi
 
 remote_ver="$(read_json_field "$manifest" version)"
 remote_tag="$(read_json_field "$manifest" upstream_tag)"
+remote_release_tag="$(read_json_field "$manifest" release_tag)"
 remote_commit="$(read_json_field "$manifest" commit)"
 remote_asset="$(read_json_field "$manifest" asset)"
 remote_url="$(read_json_field "$manifest" download_url)"
@@ -577,17 +658,29 @@ if [ -z "$remote_ver" ] || [ -z "$remote_commit" ] || [ -z "$remote_url" ] || [ 
   log "feed JSON 字段缺失，跳过"
   exit 0
 fi
-remote_release_tag="hermes-${remote_tag:-v${remote_ver}}"
+if [ -z "$remote_release_tag" ]; then
+  if [ "$CHANNEL" = "main" ]; then
+    remote_release_tag="hermes-main-${remote_commit:0:7}"
+  else
+    remote_release_tag="hermes-${remote_tag:-v${remote_ver}}"
+  fi
+fi
 
-# Check upstream latest release for visibility (non-blocking).
+# Check upstream latest target for visibility (non-blocking).
 upstream_latest=""
 upstream_latest="$(curl -fsSL --max-time 15 "$UPSTREAM_API" 2>/dev/null | /usr/bin/python3 -c '
 import json, sys
+channel = sys.argv[1]
 try:
-    print(json.load(sys.stdin).get("tag_name", ""))
+    data = json.load(sys.stdin)
+    if channel == "stable":
+        print(data.get("tag_name", ""))
+    else:
+        sha = data.get("sha", "")
+        print(sha[:12] if isinstance(sha, str) else "")
 except Exception:
     pass
-' || true)"
+' "$CHANNEL" || true)"
 
 cur_ver="none"
 cur_commit="none"
@@ -605,32 +698,75 @@ if [ -d "$HERMES_REPO/.git" ]; then
   repo_commit="$(git -C "$HERMES_REPO" rev-parse HEAD 2>/dev/null || echo unknown)"
 fi
 
+app_ahead=0
 need_app_update=0
-if [ "$FORCE" -eq 1 ] || [ ! -d "$APP" ] || [ "$cur_ver" != "$remote_ver" ] || [ "$cur_commit" != "$remote_commit" ] || [ "$cur_mech" != "external" ]; then
+if [ "$FORCE" -eq 1 ] || [ ! -d "$APP" ] || [ "$cur_mech" != "external" ]; then
+  need_app_update=1
+elif [ "$cur_commit" = "$remote_commit" ] && [ "$cur_ver" = "$remote_ver" ]; then
+  need_app_update=0
+elif [ "$cur_commit" != "none" ] && [ "$cur_commit" != "unknown" ]; then
+  commit_contains_target "$remote_commit" "$cur_commit"
+  cmp_rc=$?
+  if [ "$cmp_rc" -eq 0 ]; then
+    app_ahead=1
+    need_app_update=0
+  elif [ "$cmp_rc" -eq 2 ] && [ "$CHANNEL" = "stable" ] && [[ "$cur_ver" == *-main.* ]]; then
+    app_ahead=1
+    need_app_update=0
+    log "提示：无法验证 stable 相对当前 main (${cur_ver}) 的新旧关系，暂保持当前版本"
+  else
+    need_app_update=1
+  fi
+else
   need_app_update=1
 fi
 
+repo_ahead=0
 need_repo_update=0
-if [ -d "$HERMES_REPO/.git" ] && [ "$repo_commit" != "$remote_commit" ]; then
-  need_repo_update=1
+if [ -d "$HERMES_REPO/.git" ]; then
+  if [ "$FORCE" -eq 1 ] && [ "$repo_commit" != "$remote_commit" ]; then
+    need_repo_update=1
+  elif [ "$repo_commit" = "$remote_commit" ]; then
+    need_repo_update=0
+  elif [ "$repo_commit" != "none" ] && [ "$repo_commit" != "unknown" ]; then
+    commit_contains_target "$remote_commit" "$repo_commit"
+    cmp_rc=$?
+    if [ "$cmp_rc" -eq 0 ]; then
+      repo_ahead=1
+      need_repo_update=0
+    elif [ "$cmp_rc" -eq 2 ] && [ "$CHANNEL" = "stable" ] && [[ "$cur_ver" == *-main.* ]]; then
+      repo_ahead=1
+      need_repo_update=0
+    else
+      need_repo_update=1
+    fi
+  else
+    need_repo_update=1
+  fi
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
+  echo "Channel:        $CHANNEL"
   echo "App path:       $APP"
   echo "Local app:      version=$cur_ver commit=${cur_commit:0:12} updateMechanism=$cur_mech"
   echo "Local backend:  commit=${repo_commit:0:12}"
-  echo "Intel CI feed:  version=$remote_ver tag=$remote_tag commit=${remote_commit:0:12}"
+  echo "Intel CI feed:  version=$remote_ver tag=${remote_tag:--} commit=${remote_commit:0:12}"
   echo "Upstream latest: ${upstream_latest:-unavailable}"
-  echo "App update due: $need_app_update | Backend sync due: $need_repo_update"
+  echo "App update due: $need_app_update (ahead=$app_ahead) | Backend sync due: $need_repo_update (ahead=$repo_ahead)"
   exit 0
 fi
 
-if [ -n "$upstream_latest" ] && [ "$upstream_latest" != "$remote_tag" ]; then
-  log "提示：上游已发布 $upstream_latest，Intel 构建源当前为 ${remote_tag:-$remote_ver}（等待 CI 编译）"
+upstream_ref_label="${remote_tag:-${remote_commit:0:12}}"
+if [ -n "$upstream_latest" ] && [ "$upstream_latest" != "$upstream_ref_label" ] && [ "$app_ahead" -eq 0 ]; then
+  log "提示：上游（${CHANNEL}）已发布 $upstream_latest，Intel 构建源当前为 ${upstream_ref_label:-$remote_ver}（等待 CI 编译）"
 fi
 
 if [ "$need_app_update" -eq 0 ] && [ "$need_repo_update" -eq 0 ]; then
-  log "已是最新：App ${cur_ver} (${cur_commit:0:12}, ${cur_mech}) | 后端 ${repo_commit:0:12}"
+  if [ "$app_ahead" -eq 1 ] || [ "$repo_ahead" -eq 1 ]; then
+    log "当前版本领先于 ${CHANNEL}：App ${cur_ver} (${cur_commit:0:12}, ${cur_mech}) | 后端 ${repo_commit:0:12}（${CHANNEL} 为 ${remote_ver} / ${remote_commit:0:12}，跳过防降级）"
+  else
+    log "已是最新（${CHANNEL}）：App ${cur_ver} (${cur_commit:0:12}, ${cur_mech}) | 后端 ${repo_commit:0:12}"
+  fi
   exit 0
 fi
 
@@ -725,12 +861,14 @@ if [ "$need_app_update" -eq 1 ]; then
     log "已备份旧版到 $bak"
   fi
 
-  if ! /usr/bin/ditto "$newapp" "$APP"; then
-    log "替换失败，正在回滚"
-    rm -rf "$APP"
-    [ -d "$bak" ] && /bin/mv "$bak" "$APP" || true
-    rm -rf "$stage" "$zip"
-    exit 1
+  if ! /bin/mv "$newapp" "$APP"; then
+    if ! /usr/bin/ditto "$newapp" "$APP"; then
+      log "替换失败，正在回滚"
+      rm -rf "$APP"
+      [ -d "$bak" ] && /bin/mv "$bak" "$APP" || true
+      rm -rf "$stage" "$zip"
+      exit 1
+    fi
   fi
 
   rm -rf "$stage" "$zip"
@@ -751,19 +889,31 @@ fi
 # Re-evaluate backend commit and sync via hermes update (Electron rebuild is now skipped).
 if [ -d "$HERMES_REPO/.git" ]; then
   repo_commit="$(git -C "$HERMES_REPO" rev-parse HEAD 2>/dev/null || echo unknown)"
+  sync_repo=0
   if [ "$repo_commit" != "$remote_commit" ]; then
+    if [ "$FORCE" -eq 1 ]; then
+      sync_repo=1
+    else
+      commit_contains_target "$remote_commit" "$repo_commit"
+      cmp_rc=$?
+      if [ "$cmp_rc" -eq 1 ] || { [ "$cmp_rc" -eq 2 ] && { [ "$CHANNEL" != "stable" ] || [[ "$cur_ver" != *-main.* ]]; }; }; then
+        sync_repo=1
+      fi
+    fi
+  fi
+  if [ "$sync_repo" -eq 1 ]; then
     clean_local_desktop_build_markers || true
     hermes_bin="$(command -v hermes || echo "$HOME/.local/bin/hermes")"
     if [ -x "$hermes_bin" ]; then
-      log "同步本地 Hermes 后端至 stable ($remote_ver)..."
+      log "同步本地 Hermes 后端至 ${CHANNEL} ($remote_ver)..."
       if [ "$STDOUT_IS_LOG" -eq 1 ]; then
-        if "$hermes_bin" update --yes --channel stable </dev/null 2>&1; then
+        if "$hermes_bin" update --yes --channel "$CHANNEL" </dev/null 2>&1; then
           log "本地后端同步完成"
         else
           log "警告：hermes update 同步退出非 0，请检查 $LOG"
         fi
       else
-        if "$hermes_bin" update --yes --channel stable </dev/null >>"$LOG" 2>&1; then
+        if "$hermes_bin" update --yes --channel "$CHANNEL" </dev/null >>"$LOG" 2>&1; then
           log "本地后端同步完成"
         else
           log "警告：hermes update 同步退出非 0，请检查 $LOG"
