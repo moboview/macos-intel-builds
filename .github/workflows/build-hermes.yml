@@ -1,0 +1,245 @@
+name: Build Hermes Desktop (macOS Intel x64)
+
+on:
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream NousResearch/hermes-agent tag (e.g. v0.23.6; blank = latest stable release)'
+        required: false
+        default: ''
+        type: string
+      force:
+        description: 'Rebuild and overwrite release assets even if already published'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-hermes
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      commit_sha: ${{ steps.resolve.outputs.commit_sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      is_latest_stable: ${{ steps.resolve.outputs.is_latest_stable }}
+    steps:
+      - name: Check upstream release and existing Intel build
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          INPUT_FORCE: ${{ inputs.force == true && 'true' || 'false' }}
+          SELF_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          UPSTREAM = "NousResearch/hermes-agent"
+          STABLE_RE = re.compile(r"^v(\d+\.\d+\.\d+)$")
+          SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+          TOKEN = os.environ.get("GH_TOKEN", "")
+
+          def api_get(path: str, allow_404: bool = False):
+              url = f"https://api.github.com/{path.lstrip('/')}"
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "macos-intel-builds/1.0",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+              if TOKEN:
+                  headers["Authorization"] = f"Bearer {TOKEN}"
+              req = urllib.request.Request(url, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  if allow_404 and exc.code == 404:
+                      return None
+                  body = exc.read().decode("utf-8", errors="replace")
+                  raise RuntimeError(f"GitHub API GET {url} failed ({exc.code}): {body}") from exc
+
+          latest_rel = api_get(f"repos/{UPSTREAM}/releases/latest")
+          latest_tag = latest_rel["tag_name"]
+
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          target_rel = api_get(f"repos/{UPSTREAM}/releases/tags/{input_tag}") if input_tag else latest_rel
+
+          if target_rel.get("draft") or target_rel.get("prerelease"):
+              raise RuntimeError(f"Target release {target_rel.get('tag_name')} is draft or prerelease")
+
+          upstream_tag = target_rel["tag_name"]
+          match = STABLE_RE.fullmatch(upstream_tag)
+          if not match:
+              raise RuntimeError(f"Unsupported upstream tag format: {upstream_tag!r} (expected vX.Y.Z)")
+
+          version = match.group(1)
+          commit_obj = api_get(f"repos/{UPSTREAM}/commits/{upstream_tag}")
+          commit_sha = commit_obj["sha"].lower()
+          if not SHA_RE.fullmatch(commit_sha):
+              raise RuntimeError(f"Invalid commit SHA resolved for {upstream_tag}: {commit_sha!r}")
+
+          release_tag = f"hermes-{upstream_tag}"
+          asset_name = f"Hermes-{version}-mac-x64.zip"
+          is_latest_stable = (upstream_tag == latest_tag)
+
+          existing = api_get(f"repos/{os.environ['SELF_REPO']}/releases/tags/{release_tag}", allow_404=True)
+          already_published = False
+          if existing and isinstance(existing.get("assets"), list):
+              already_published = any(a.get("name") == asset_name for a in existing["assets"])
+
+          force = os.environ.get("INPUT_FORCE") == "true"
+          should_build = force or not already_published
+
+          print(
+              f"upstream_tag={upstream_tag} version={version} commit={commit_sha} "
+              f"is_latest_stable={is_latest_stable} already_published={already_published} "
+              f"force={force} should_build={should_build}"
+          )
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"should_build={'true' if should_build else 'false'}\n")
+              fh.write(f"upstream_tag={upstream_tag}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"commit_sha={commit_sha}\n")
+              fh.write(f"release_tag={release_tag}\n")
+              fh.write(f"is_latest_stable={'true' if is_latest_stable else 'false'}\n")
+          PY
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - name: Assert Intel x86_64 runner
+        run: |
+          arch="$(uname -m)"
+          echo "Runner arch: $arch"
+          test "$arch" = "x86_64"
+
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream Hermes (${{ needs.check.outputs.upstream_tag }})
+        uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ needs.check.outputs.upstream_tag }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Verify upstream commit matches API
+        run: |
+          actual="$(git -C upstream rev-parse HEAD)"
+          echo "Upstream HEAD: $actual"
+          test "$actual" = "${{ needs.check.outputs.commit_sha }}"
+
+      - name: Cache pinned Hermes JS toolchains (darwin-x64)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/hermes-tools
+          key: hermes-tools-x64-${{ hashFiles('upstream/pm/lock.json') }}
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pnpm-store
+          key: hermes-pnpm-x64-${{ hashFiles('upstream/pnpm-lock.yaml') }}
+          restore-keys: |
+            hermes-pnpm-x64-
+
+      - name: Install pinned Node and pnpm from pm/lock.json
+        run: |
+          python3 scripts/install-hermes-tools.py \
+            --lock upstream/pm/lock.json \
+            --tools-dir "${{ runner.temp }}/hermes-tools" \
+            --platform darwin-x64 \
+            --github-path "$GITHUB_PATH"
+
+      - name: Install upstream desktop workspace dependencies
+        env:
+          CI: '1'
+        run: |
+          pnpm --dir upstream \
+            --filter "{./apps/desktop}..." --filter . \
+            install --frozen-lockfile --trust-lockfile --prod=false \
+            --store-dir "${{ runner.temp }}/pnpm-store"
+
+      - name: Build Hermes Desktop (macOS Intel x64)
+        run: |
+          node scripts/build-hermes-desktop.mjs \
+            --upstream upstream \
+            --tag "${{ needs.check.outputs.upstream_tag }}" \
+            --commit "${{ needs.check.outputs.commit_sha }}" \
+            --version "${{ needs.check.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --release-tag "${{ needs.check.outputs.release_tag }}" \
+            --out-dir dist-release
+
+      - name: Publish versioned GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          COMMIT_SHA: ${{ needs.check.outputs.commit_sha }}
+        run: |
+          ASSET="Hermes-${VERSION}-mac-x64.zip"
+          SHA256="$(awk '{print $1}' "dist-release/${ASSET}.sha256")"
+          cat > dist-release/RELEASE_NOTES.md <<EOF
+          Unofficial macOS Intel (\`x86_64\`) desktop build for **NousResearch/hermes-agent** \`${UPSTREAM_TAG}\`.
+
+          - **Version**: \`${VERSION}\`
+          - **Upstream tag**: [\`${UPSTREAM_TAG}\`](https://github.com/NousResearch/hermes-agent/releases/tag/${UPSTREAM_TAG})
+          - **Upstream commit**: \`${COMMIT_SHA}\`
+          - **Architecture**: \`x86_64\` (unsigned CI artifact; local updater re-signs before install)
+          - **SHA-256** (\`${ASSET}\`): \`${SHA256}\`
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "dist-release/${ASSET}" \
+              "dist-release/${ASSET}.sha256" \
+              "dist-release/manifest.json" \
+              --clobber
+            gh release edit "$RELEASE_TAG" \
+              --title "Hermes Desktop ${VERSION} (macOS Intel x64)" \
+              --notes-file dist-release/RELEASE_NOTES.md
+          else
+            gh release create "$RELEASE_TAG" \
+              "dist-release/${ASSET}" \
+              "dist-release/${ASSET}.sha256" \
+              "dist-release/manifest.json" \
+              --title "Hermes Desktop ${VERSION} (macOS Intel x64)" \
+              --notes-file dist-release/RELEASE_NOTES.md
+          fi
+
+      - name: Update rolling hermes-latest feed
+        if: needs.check.outputs.is_latest_stable == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp dist-release/manifest.json dist-release/hermes-stable-mac-x64.json
+          if ! gh release view hermes-latest >/dev/null 2>&1; then
+            gh release create hermes-latest \
+              --title "Hermes Desktop Intel x64 (Latest Feed)" \
+              --notes "Rolling feed pointer for macOS Intel x64 stable builds."
+          fi
+          gh release upload hermes-latest dist-release/hermes-stable-mac-x64.json --clobber

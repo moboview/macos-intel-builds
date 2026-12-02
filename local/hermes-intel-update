@@ -1,0 +1,768 @@
+#!/usr/bin/env bash
+# Hermes Desktop (macOS Intel x64) auto-updater via GitHub Releases.
+# Fetches the CI-built x86_64 Hermes.app zip, verifies SHA-256, checks gateway
+# idle state before interrupting active sessions, re-signs inside-out, swaps
+# /Applications/Hermes.app atomically, and keeps the local backend in sync.
+set -uo pipefail
+
+APP="${HERMES_APP_PATH:-/Applications/Hermes.app}"
+HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+HERMES_REPO="${HERMES_REPO:-$HERMES_HOME/hermes-agent}"
+HERMES_INTEL_REPO="${HERMES_INTEL_REPO:-moboview/macos-intel-builds}"
+FEED_URL="${HERMES_INTEL_FEED_URL:-https://github.com/${HERMES_INTEL_REPO}/releases/download/hermes-latest/hermes-stable-mac-x64.json}"
+UPSTREAM_API="${HERMES_UPSTREAM_LATEST_API:-https://api.github.com/repos/NousResearch/hermes-agent/releases/latest}"
+CACHE="${HERMES_INTEL_CACHE:-$HOME/Library/Caches/hermes-intel-update}"
+LOG="${HERMES_INTEL_LOG:-$HOME/.hermes-intel-update.log}"
+
+export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$HOME/.local/opt/node-current/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+
+CHECK_ONLY=0
+CHECK_IDLE_ONLY=0
+FORCE=0
+FORCE_BUSY=0
+SIGN_ONLY=0
+
+usage() {
+  cat <<'EOF'
+Usage: hermes-intel-update [options]
+
+Options:
+  --check       Check remote Intel release feed vs local Hermes.app and backend
+  --check-idle  Check whether local Hermes gateway is idle (exit 0=idle, 2=busy)
+  --force       Reinstall even when local version/commit matches remote manifest
+  --force-busy  Proceed even if an active gateway turn is detected
+  --sign-only   Re-sign $HERMES_APP_PATH (default /Applications/Hermes.app) and verify
+  -h, --help    Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check) CHECK_ONLY=1; shift ;;
+    --check-idle) CHECK_IDLE_ONLY=1; shift ;;
+    --force) FORCE=1; shift ;;
+    --force-busy) FORCE_BUSY=1; shift ;;
+    --sign-only) SIGN_ONLY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+mkdir -p "$CACHE"
+
+log() {
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+}
+
+notify_macos() {
+  local title="$1"
+  local body="$2"
+  /usr/bin/osascript - "$title" "$body" >/dev/null 2>&1 <<'APPLESCRIPT' || true
+on run argv
+  display notification (item 2 of argv) with title (item 1 of argv)
+end run
+APPLESCRIPT
+}
+
+# Single-instance lock (skip only for read-only --check / --check-idle).
+LOCKDIR="$CACHE/run.lock"
+LOCK_OWNED=0
+TMP_ENT_MAIN=""
+TMP_ENT_INHERIT=""
+
+cleanup() {
+  if [ -n "$TMP_ENT_MAIN" ] && [ -f "$TMP_ENT_MAIN" ]; then rm -f "$TMP_ENT_MAIN"; fi
+  if [ -n "$TMP_ENT_INHERIT" ] && [ -f "$TMP_ENT_INHERIT" ]; then rm -f "$TMP_ENT_INHERIT"; fi
+  if [ "$LOCK_OWNED" -eq 1 ] && [ -d "$LOCKDIR" ]; then
+    local owner=""
+    owner="$(cat "$LOCKDIR/pid" 2>/dev/null || true)"
+    if [ "$owner" = "$$" ]; then
+      rm -rf "$LOCKDIR"
+    fi
+  fi
+}
+trap cleanup EXIT
+
+acquire_lock() {
+  if mkdir "$LOCKDIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCKDIR/pid"
+    LOCK_OWNED=1
+    return 0
+  fi
+  local existing_pid=""
+  existing_pid="$(cat "$LOCKDIR/pid" 2>/dev/null || true)"
+  if [ -n "$existing_pid" ] && kill -0 "$existing_pid" 2>/dev/null; then
+    log "已有另一实例 (pid $existing_pid) 正在运行，跳过"
+    return 1
+  fi
+  rm -rf "$LOCKDIR"
+  if mkdir "$LOCKDIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCKDIR/pid"
+    LOCK_OWNED=1
+    return 0
+  fi
+  log "无法获取运行锁 $LOCKDIR，跳过"
+  return 1
+}
+
+# Returns 0 when idle, 2 when busy. Prints a human-readable detail line to stdout.
+check_hermes_idle() {
+  /usr/bin/python3 - "$HERMES_HOME" <<'PY'
+from __future__ import annotations
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+from typing import Optional
+
+home = Path(sys.argv[1]).expanduser()
+reasons = []
+
+marker = home / ".hermes-update-in-progress"
+if marker.exists():
+    reasons.append("检测到 .hermes-update-in-progress 正在更新")
+
+def pid_alive(pid) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+state_path = home / "gateway_state.json"
+if state_path.is_file():
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+        if isinstance(state, dict) and pid_alive(state.get("pid")):
+            active_agents = state.get("active_agents") or 0
+            gw_state = state.get("gateway_state")
+            active_work = state.get("active_work")
+            if isinstance(active_agents, int) and active_agents > 0:
+                reasons.append(f"gateway_state.json active_agents={active_agents}")
+            if gw_state == "draining":
+                reasons.append("gateway_state=draining")
+            if isinstance(active_work, list) and len(active_work) > 0:
+                reasons.append(f"gateway_state.json active_work={len(active_work)}")
+    except Exception as exc:
+        print(f"idle-check-warn: failed reading gateway_state.json: {exc}", file=sys.stderr)
+
+def resolve_sock_path() -> Optional[Path]:
+    pointer = home / "gateway.sock.path"
+    if pointer.is_file():
+        try:
+            target = Path(pointer.read_text(encoding="utf-8").strip())
+            if target.exists():
+                return target
+        except OSError:
+            pass
+    direct = home / "gateway.sock"
+    if direct.exists():
+        return direct
+    return None
+
+sock_path = resolve_sock_path()
+if sock_path is not None:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(3.0)
+            sock.connect(str(sock_path))
+            sock.sendall(b'{"verb":"active-work","id":1,"protocol":1}\n')
+            chunks = []
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+            raw = b"".join(chunks).partition(b"\n")[0]
+            if raw:
+                resp = json.loads(raw.decode("utf-8"))
+                if isinstance(resp, dict) and resp.get("ok") is True:
+                    res = resp.get("result") or {}
+                    cnt = res.get("active_agents") or 0
+                    work = res.get("active_work") or []
+                    if (isinstance(cnt, int) and cnt > 0) or (isinstance(work, list) and len(work) > 0):
+                        reasons.append(f"gateway.sock active_agents={cnt} active_work={len(work)}")
+    except OSError:
+        pass
+    except Exception as exc:
+        print(f"idle-check-warn: gateway.sock probe error: {exc}", file=sys.stderr)
+
+if reasons:
+    print("BUSY: " + "; ".join(reasons))
+    sys.exit(2)
+print("IDLE")
+sys.exit(0)
+PY
+}
+
+read_configured_signing_identity() {
+  /usr/bin/python3 - "$HERMES_HOME/config.yaml" <<'PY'
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+if not cfg_path.is_file():
+    sys.exit(0)
+
+identity = None
+in_desktop = False
+desktop_indent = None
+for raw in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    stripped = raw.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    indent = len(raw) - len(raw.lstrip(" "))
+    if not in_desktop:
+        if re.match(r"^desktop\s*:\s*(?:#.*)?$", raw):
+            in_desktop = True
+            desktop_indent = indent
+        continue
+    if indent <= (desktop_indent or 0):
+        break
+    m = re.match(r"^\s*macos_signing_identity\s*:\s*(.+?)\s*(?:#.*)?$", raw)
+    if m:
+        val = m.group(1).strip()
+        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            val = val[1:-1]
+        identity = val
+        break
+
+if not identity:
+    sys.exit(0)
+
+out = subprocess.run(
+    ["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"],
+    capture_output=True, text=True, check=False
+).stdout or ""
+if f'"{identity}"' in out:
+    print(identity)
+PY
+}
+
+ensure_entitlements_files() {
+  local repo_main="$HERMES_REPO/apps/desktop/electron/entitlements.mac.plist"
+  local repo_inherit="$HERMES_REPO/apps/desktop/electron/entitlements.mac.inherit.plist"
+  if [ -f "$repo_main" ] && [ -f "$repo_inherit" ]; then
+    ENT_MAIN="$repo_main"
+    ENT_INHERIT="$repo_inherit"
+    return 0
+  fi
+
+  TMP_ENT_MAIN="$(mktemp "${TMPDIR:-/tmp}/hermes-ent-main.XXXXXX.plist")"
+  TMP_ENT_INHERIT="$(mktemp "${TMPDIR:-/tmp}/hermes-ent-inherit.XXXXXX.plist")"
+  cat > "$TMP_ENT_MAIN" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+  <key>com.apple.security.automation.apple-events</key>
+  <true/>
+  <key>com.apple.security.personal-information.calendars</key>
+  <true/>
+  <key>com.apple.security.personal-information.reminders</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+  cat > "$TMP_ENT_INHERIT" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+  <key>com.apple.security.automation.apple-events</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+  ENT_MAIN="$TMP_ENT_MAIN"
+  ENT_INHERIT="$TMP_ENT_INHERIT"
+}
+
+sign_hermes_app() {
+  local target_app="$1"
+  local identity="-"
+  local configured=""
+  configured="$(read_configured_signing_identity || true)"
+  if [ -n "$configured" ]; then
+    identity="$configured"
+    log "使用配置的钥匙串签名身份: $identity"
+  else
+    log "未配置有效自签证书，使用 identifier 固定 ad-hoc 签名（=designated => identifier）"
+  fi
+
+  ensure_entitlements_files
+  /usr/bin/xattr -cr "$target_app" 2>/dev/null || true
+
+  if /usr/bin/python3 - "$target_app" "$identity" "$ENT_MAIN" "$ENT_INHERIT" <<'PY'
+from __future__ import annotations
+import os
+import plistlib
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+app = Path(sys.argv[1]).resolve()
+identity = sys.argv[2]
+ent_main = Path(sys.argv[3])
+ent_inherit = Path(sys.argv[4])
+
+MACHO_MAGICS = {
+    0xFEEDFACE, 0xCEFAEDFE,
+    0xFEEDFACF, 0xCFFAEDFE,
+    0xCAFEBABE, 0xBEBAFECA,
+}
+
+def is_macho(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(4)
+        if len(head) < 4:
+            return False
+        return struct.unpack(">I", head)[0] in MACHO_MAGICS
+    except OSError:
+        return False
+
+def bundle_id_for(bundle: Path) -> Optional[str]:
+    candidates = [bundle / "Contents" / "Info.plist"]
+    if bundle.suffix == ".framework":
+        candidates.extend(sorted(bundle.glob("Versions/*/Resources/Info.plist")))
+        candidates.append(bundle / "Resources" / "Info.plist")
+    for plist_path in candidates:
+        if plist_path.is_file():
+            try:
+                data = plistlib.loads(plist_path.read_bytes())
+                bid = data.get("CFBundleIdentifier")
+                if isinstance(bid, str) and bid:
+                    return bid
+            except Exception:
+                pass
+    return None
+
+def bundle_main_executables(bundle: Path) -> set:
+    out = set()
+    if bundle.suffix == ".app":
+        macos_dir = bundle / "Contents" / "MacOS"
+        if macos_dir.is_dir():
+            for child in macos_dir.iterdir():
+                if child.is_file() and not child.is_symlink():
+                    out.add(child.resolve())
+    elif bundle.suffix == ".framework":
+        fw_name = bundle.stem
+        for candidate in [bundle / fw_name, *bundle.glob(f"Versions/*/{fw_name}")]:
+            if candidate.is_file() and not candidate.is_symlink():
+                out.add(candidate.resolve())
+    return out
+
+def sign_item(path: Path, *, entitlements: Optional[Path] = None, identifier: Optional[str] = None, runtime: bool = True) -> None:
+    cmd = ["/usr/bin/codesign", "--force", "--sign", identity, "--timestamp=none"]
+    if runtime:
+        cmd += ["--options", "runtime"]
+    if entitlements is not None:
+        cmd += ["--entitlements", str(entitlements)]
+    if identifier and identity == "-":
+        cmd += ["--requirements", f'=designated => identifier "{identifier}"']
+    cmd.append(str(path))
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"codesign failed for {path}: {(res.stderr or res.stdout).strip()}")
+
+contents = app / "Contents"
+bundles = set()
+bundle_execs = set(bundle_main_executables(app))
+
+frameworks_dir = contents / "Frameworks"
+if frameworks_dir.is_dir():
+    for root, dirs, _files in os.walk(frameworks_dir):
+        root_p = Path(root)
+        if root_p.suffix in {".framework", ".app"}:
+            bundles.add(root_p)
+            bundle_execs.update(bundle_main_executables(root_p))
+        for d in dirs:
+            dp = root_p / d
+            if dp.suffix in {".framework", ".app"}:
+                bundles.add(dp)
+                bundle_execs.update(bundle_main_executables(dp))
+
+standalone: list[Path] = []
+for root, _dirs, files in os.walk(contents):
+    root_p = Path(root)
+    for name in files:
+        fp = root_p / name
+        if fp.is_symlink():
+            continue
+        resolved = fp.resolve()
+        if resolved in bundle_execs:
+            continue
+        if is_macho(fp):
+            standalone.append(fp)
+
+standalone.sort(key=lambda p: len(p.parts), reverse=True)
+for fp in standalone:
+    sign_item(fp, runtime=False)
+
+for bundle in sorted(bundles, key=lambda p: len(p.parts), reverse=True):
+    sign_item(bundle, entitlements=ent_inherit, identifier=bundle_id_for(bundle), runtime=True)
+
+sign_item(app, entitlements=ent_main, identifier=bundle_id_for(app) or "com.nousresearch.hermes", runtime=True)
+
+verify = subprocess.run(
+    ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)],
+    capture_output=True, text=True, check=False
+)
+if verify.returncode != 0:
+    raise RuntimeError(f"strict verify failed: {(verify.stderr or verify.stdout).strip()}")
+
+print(f"SIGNED_OK standalone={len(standalone)} bundles={len(bundles)} identity={identity}")
+PY
+  then
+    log "inside-out 签名校验通过 ($target_app)"
+    return 0
+  fi
+
+  log "警告：inside-out 签名失败，回退 legacy deep ad-hoc 签名"
+  /usr/bin/codesign --force --deep --sign - "$target_app" >/dev/null 2>&1 || return 1
+  /usr/bin/codesign --verify --deep --strict "$target_app" >/dev/null 2>&1 || return 1
+  return 0
+}
+
+fetch_manifest() {
+  local dest="$1"
+  if curl -fsSL --max-time 30 -o "$dest" "$FEED_URL" 2>/dev/null; then
+    return 0
+  fi
+  if command -v gh >/dev/null 2>&1; then
+    if gh release download hermes-latest -R "$HERMES_INTEL_REPO" -p hermes-stable-mac-x64.json -O "$dest" --clobber >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+download_release_asset() {
+  local url="$1"
+  local release_tag="$2"
+  local asset="$3"
+  local dest="$4"
+  if curl -fL --retry 3 --max-time 900 -o "$dest" "$url"; then
+    return 0
+  fi
+  if command -v gh >/dev/null 2>&1; then
+    if gh release download "$release_tag" -R "$HERMES_INTEL_REPO" -p "$asset" -O "$dest" --clobber >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+read_json_field() {
+  local file="$1"
+  local field="$2"
+  /usr/bin/python3 - "$file" "$field" <<'PY'
+import json, sys
+try:
+    data = json.loads(open(sys.argv[1], encoding="utf-8-sig").read())
+    val = data.get(sys.argv[2])
+    if val is not None:
+        sys.stdout.write(str(val))
+except Exception:
+    pass
+PY
+}
+
+clean_local_desktop_build_markers() {
+  if [ -d "$HERMES_REPO/apps/desktop/release" ]; then
+    rm -rf "$HERMES_REPO/apps/desktop/release"
+    log "已清理本地 apps/desktop/release（防止 hermes update 触发本地 Electron 重编）"
+  fi
+  if [ -d "$HERMES_REPO/apps/desktop/dist" ]; then
+    rm -rf "$HERMES_REPO/apps/desktop/dist"
+    log "已清理本地 apps/desktop/dist"
+  fi
+  local record_file="$HERMES_HOME/desktop-installed-apps.json"
+  if [ -f "$record_file" ]; then
+    /usr/bin/python3 - "$record_file" "$APP" <<'PY'
+import json, sys
+from pathlib import Path
+
+record_path = Path(sys.argv[1])
+target_app = sys.argv[2]
+try:
+    data = json.loads(record_path.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+apps = data.get("apps")
+if isinstance(apps, list) and target_app in apps:
+    data["apps"] = [a for a in apps if a != target_app]
+    record_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print("removed")
+PY
+  fi
+}
+
+if [ "$CHECK_IDLE_ONLY" -eq 1 ]; then
+  out="$(check_hermes_idle)"
+  rc=$?
+  printf '%s\n' "$out"
+  exit "$rc"
+fi
+
+if [ "$SIGN_ONLY" -eq 1 ]; then
+  [ -d "$APP" ] || { echo "App not found: $APP" >&2; exit 1; }
+  sign_hermes_app "$APP"
+  exit $?
+fi
+
+if [ "$CHECK_ONLY" -eq 0 ]; then
+  acquire_lock || exit 0
+  if [ -e "$HERMES_HOME/.hermes-update-in-progress" ]; then
+    log "检测到 $HERMES_HOME/.hermes-update-in-progress，跳过本轮"
+    exit 0
+  fi
+fi
+
+manifest="$CACHE/hermes-stable-mac-x64.json"
+if ! fetch_manifest "$manifest"; then
+  log "拉取 Intel feed 失败：$FEED_URL"
+  exit 0
+fi
+
+remote_ver="$(read_json_field "$manifest" version)"
+remote_tag="$(read_json_field "$manifest" upstream_tag)"
+remote_commit="$(read_json_field "$manifest" commit)"
+remote_asset="$(read_json_field "$manifest" asset)"
+remote_url="$(read_json_field "$manifest" download_url)"
+remote_sha256="$(read_json_field "$manifest" sha256)"
+
+if [ -z "$remote_ver" ] || [ -z "$remote_commit" ] || [ -z "$remote_url" ] || [ -z "$remote_sha256" ]; then
+  log "feed JSON 字段缺失，跳过"
+  exit 0
+fi
+remote_release_tag="hermes-${remote_tag:-v${remote_ver}}"
+
+# Check upstream latest release for visibility (non-blocking).
+upstream_latest=""
+upstream_latest="$(curl -fsSL --max-time 15 "$UPSTREAM_API" 2>/dev/null | /usr/bin/python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("tag_name", ""))
+except Exception:
+    pass
+' || true)"
+
+cur_ver="none"
+cur_commit="none"
+cur_mech="none"
+if [ -d "$APP" ]; then
+  cur_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || echo unknown)"
+  if [ -f "$APP/Contents/Resources/install-stamp.json" ]; then
+    cur_commit="$(read_json_field "$APP/Contents/Resources/install-stamp.json" commit)"
+    cur_mech="$(read_json_field "$APP/Contents/Resources/install-stamp.json" updateMechanism)"
+  fi
+fi
+
+repo_commit="none"
+if [ -d "$HERMES_REPO/.git" ]; then
+  repo_commit="$(git -C "$HERMES_REPO" rev-parse HEAD 2>/dev/null || echo unknown)"
+fi
+
+need_app_update=0
+if [ "$FORCE" -eq 1 ] || [ ! -d "$APP" ] || [ "$cur_ver" != "$remote_ver" ] || [ "$cur_commit" != "$remote_commit" ] || [ "$cur_mech" != "external" ]; then
+  need_app_update=1
+fi
+
+need_repo_update=0
+if [ -d "$HERMES_REPO/.git" ] && [ "$repo_commit" != "$remote_commit" ]; then
+  need_repo_update=1
+fi
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+  echo "App path:       $APP"
+  echo "Local app:      version=$cur_ver commit=${cur_commit:0:12} updateMechanism=$cur_mech"
+  echo "Local backend:  commit=${repo_commit:0:12}"
+  echo "Intel CI feed:  version=$remote_ver tag=$remote_tag commit=${remote_commit:0:12}"
+  echo "Upstream latest:${upstream_latest:+ $upstream_latest}${upstream_latest:- unavailable}"
+  echo "App update due: $need_app_update | Backend sync due: $need_repo_update"
+  exit 0
+fi
+
+if [ -n "$upstream_latest" ] && [ "$upstream_latest" != "$remote_tag" ]; then
+  log "提示：上游已发布 $upstream_latest，Intel 构建源当前为 ${remote_tag:-$remote_ver}（等待 CI 编译）"
+fi
+
+if [ "$need_app_update" -eq 0 ] && [ "$need_repo_update" -eq 0 ]; then
+  log "已是最新：App ${cur_ver} (${cur_commit:0:12}, ${cur_mech}) | 后端 ${repo_commit:0:12}"
+  exit 0
+fi
+
+if [ "$FORCE_BUSY" -eq 0 ]; then
+  idle_out="$(check_hermes_idle)" || {
+    log "推迟更新：$idle_out"
+    stamp="$CACHE/notified-busy-$(printf '%s' "$remote_ver-$remote_commit" | tr -c 'A-Za-z0-9.-' '_')"
+    if [ ! -f "$stamp" ]; then
+      notify_macos "Hermes 更新就绪 ($remote_ver)" "检测到活跃会话，已推迟自动安装；空闲后自动更新或运行 hermes-intel-update"
+      : > "$stamp"
+    fi
+    exit 0
+  }
+fi
+
+if [ "$need_app_update" -eq 1 ]; then
+  zip="$CACHE/$remote_asset"
+  log "准备更新 Hermes.app: $cur_ver (${cur_commit:0:12}) -> $remote_ver (${remote_commit:0:12})"
+  if ! download_release_asset "$remote_url" "$remote_release_tag" "$remote_asset" "$zip"; then
+    log "下载失败：$remote_url"
+    exit 1
+  fi
+
+  actual_sha256="$(/usr/bin/shasum -a 256 "$zip" | awk '{print $1}')"
+  if [ "$actual_sha256" != "$remote_sha256" ]; then
+    log "SHA-256 校验失败：期望 $remote_sha256，实际 $actual_sha256"
+    rm -f "$zip"
+    exit 1
+  fi
+  log "SHA-256 校验通过：$actual_sha256"
+
+  stage="$CACHE/stage"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  if ! /usr/bin/ditto -x -k "$zip" "$stage"; then
+    log "解包失败：$zip"
+    rm -rf "$stage" "$zip"
+    exit 1
+  fi
+
+  newapp="$(/usr/bin/find "$stage" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+  if [ -z "${newapp:-}" ] || [ ! -d "$newapp" ]; then
+    log "压缩包内未找到 .app"
+    rm -rf "$stage" "$zip"
+    exit 1
+  fi
+
+  staged_arch="$(/usr/bin/file "$newapp/Contents/MacOS/Hermes" 2>/dev/null || true)"
+  staged_bid="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$newapp/Contents/Info.plist" 2>/dev/null || true)"
+  staged_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$newapp/Contents/Info.plist" 2>/dev/null || true)"
+  staged_commit="$(read_json_field "$newapp/Contents/Resources/install-stamp.json" commit)"
+  case "$staged_arch" in
+    *x86_64*) ;;
+    *) log "构建产物架构校验失败：$staged_arch"; rm -rf "$stage" "$zip"; exit 1 ;;
+  esac
+  if [ "$staged_bid" != "com.nousresearch.hermes" ] || [ "$staged_ver" != "$remote_ver" ] || [ "$staged_commit" != "$remote_commit" ]; then
+    log "构建产物元数据不匹配：bid=$staged_bid ver=$staged_ver commit=$staged_commit"
+    rm -rf "$stage" "$zip"
+    exit 1
+  fi
+
+  if ! sign_hermes_app "$newapp"; then
+    log "签名失败，保留现有应用"
+    rm -rf "$stage" "$zip"
+    exit 1
+  fi
+
+  WAS_RUNNING=0
+  if /usr/bin/pgrep -f "^${APP}/Contents/MacOS/Hermes" >/dev/null 2>&1; then
+    WAS_RUNNING=1
+    log "正在平滑退出运行中的 Hermes.app..."
+    /usr/bin/osascript -e 'tell application id "com.nousresearch.hermes" to quit' >/dev/null 2>&1 || true
+    for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+      /usr/bin/pgrep -f "^${APP}/Contents/MacOS/Hermes" >/dev/null 2>&1 || break
+      sleep 1
+    done
+    if /usr/bin/pgrep -f "^${APP}/Contents/MacOS/Hermes" >/dev/null 2>&1; then
+      /usr/bin/pkill -f "^${APP}/Contents/MacOS/Hermes" >/dev/null 2>&1 || true
+      sleep 2
+    fi
+  fi
+
+  app_parent="$(dirname "$APP")"
+  app_base="$(basename "$APP")"
+  bak="$app_parent/.${app_base}.bak-$(date +%Y%m%d-%H%M%S)"
+  if [ -d "$APP" ]; then
+    if ! /bin/mv "$APP" "$bak"; then
+      log "备份旧版失败：$APP -> $bak"
+      rm -rf "$stage" "$zip"
+      exit 1
+    fi
+    log "已备份旧版到 $bak"
+  fi
+
+  if ! /usr/bin/ditto "$newapp" "$APP"; then
+    log "替换失败，正在回滚"
+    rm -rf "$APP"
+    [ -d "$bak" ] && /bin/mv "$bak" "$APP" || true
+    rm -rf "$stage" "$zip"
+    exit 1
+  fi
+
+  rm -rf "$stage" "$zip"
+
+  # Prune older backups, keeping only the most recent 1.
+  ls -1dt "$app_parent/.${app_base}.bak-"* 2>/dev/null | tail -n +2 | while IFS= read -r old_bak; do
+    [ -n "$old_bak" ] && rm -rf "$old_bak"
+  done
+
+  clean_local_desktop_build_markers || true
+else
+  WAS_RUNNING=0
+  if /usr/bin/pgrep -f "^${APP}/Contents/MacOS/Hermes" >/dev/null 2>&1; then
+    WAS_RUNNING=1
+  fi
+fi
+
+# Re-evaluate backend commit and sync via hermes update (Electron rebuild is now skipped).
+if [ -d "$HERMES_REPO/.git" ]; then
+  repo_commit="$(git -C "$HERMES_REPO" rev-parse HEAD 2>/dev/null || echo unknown)"
+  if [ "$repo_commit" != "$remote_commit" ]; then
+    clean_local_desktop_build_markers || true
+    hermes_bin="$(command -v hermes || echo "$HOME/.local/bin/hermes")"
+    if [ -x "$hermes_bin" ]; then
+      log "同步本地 Hermes 后端至 stable ($remote_ver)..."
+      if "$hermes_bin" update --yes --channel stable </dev/null >>"$LOG" 2>&1; then
+        log "本地后端同步完成"
+      else
+        log "警告：hermes update 同步退出非 0，请检查 $LOG"
+      fi
+    else
+      log "警告：未找到 hermes CLI，跳过后端同步"
+    fi
+  fi
+fi
+
+if [ "${WAS_RUNNING:-0}" -eq 1 ]; then
+  log "重新启动 $APP"
+  /usr/bin/open -a "$APP" || log "警告：重新启动 $APP 失败"
+fi
+
+rm -f "$CACHE"/notified-busy-* 2>/dev/null || true
+notify_macos "Hermes 更新完成" "已同步至 Intel x64 v${remote_ver}"
+log "更新完成：v${remote_ver} (${remote_commit:0:12})"
