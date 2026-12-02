@@ -49,9 +49,18 @@ while [ $# -gt 0 ]; do
 done
 
 mkdir -p "$CACHE"
+touch "$LOG" 2>/dev/null || true
+STDOUT_IS_LOG=0
+if [ "$(/usr/bin/stat -f '%d:%i' /dev/fd/1 2>/dev/null || true)" = "$(/usr/bin/stat -f '%d:%i' "$LOG" 2>/dev/null || echo none)" ]; then
+  STDOUT_IS_LOG=1
+fi
 
 log() {
-  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+  if [ "$STDOUT_IS_LOG" -eq 1 ]; then
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+  else
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+  fi
 }
 
 notify_macos() {
@@ -611,7 +620,7 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
   echo "Local app:      version=$cur_ver commit=${cur_commit:0:12} updateMechanism=$cur_mech"
   echo "Local backend:  commit=${repo_commit:0:12}"
   echo "Intel CI feed:  version=$remote_ver tag=$remote_tag commit=${remote_commit:0:12}"
-  echo "Upstream latest:${upstream_latest:+ $upstream_latest}${upstream_latest:- unavailable}"
+  echo "Upstream latest: ${upstream_latest:-unavailable}"
   echo "App update due: $need_app_update | Backend sync due: $need_repo_update"
   exit 0
 fi
@@ -747,10 +756,18 @@ if [ -d "$HERMES_REPO/.git" ]; then
     hermes_bin="$(command -v hermes || echo "$HOME/.local/bin/hermes")"
     if [ -x "$hermes_bin" ]; then
       log "同步本地 Hermes 后端至 stable ($remote_ver)..."
-      if "$hermes_bin" update --yes --channel stable </dev/null >>"$LOG" 2>&1; then
-        log "本地后端同步完成"
+      if [ "$STDOUT_IS_LOG" -eq 1 ]; then
+        if "$hermes_bin" update --yes --channel stable </dev/null 2>&1; then
+          log "本地后端同步完成"
+        else
+          log "警告：hermes update 同步退出非 0，请检查 $LOG"
+        fi
       else
-        log "警告：hermes update 同步退出非 0，请检查 $LOG"
+        if "$hermes_bin" update --yes --channel stable </dev/null >>"$LOG" 2>&1; then
+          log "本地后端同步完成"
+        else
+          log "警告：hermes update 同步退出非 0，请检查 $LOG"
+        fi
       fi
     else
       log "警告：未找到 hermes CLI，跳过后端同步"
