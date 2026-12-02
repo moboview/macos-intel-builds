@@ -11,7 +11,7 @@
   <key>RunAtLoad</key>
   <true/>
   <key>StartInterval</key>
-  <integer>3600</integer>
+  <integer>1800</integer>
   <key>StandardOutPath</key>
   <string>__HOME__/.hermes-intel-update.log</string>
   <key>StandardErrorPath</key>

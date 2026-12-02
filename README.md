@@ -13,7 +13,7 @@ Planned:
 ## Architecture (Hermes Desktop)
 
 1. **Cloud Builder ([`.github/workflows/build-hermes.yml`](.github/workflows/build-hermes.yml))**:
-   - Checks `NousResearch/hermes-agent` latest stable release every 2 hours (or via manual `workflow_dispatch`).
+   - Checks `NousResearch/hermes-agent` latest stable release every 30 minutes (or via manual `workflow_dispatch`).
    - When a new `vX.Y.Z` stable tag appears without an existing `hermes-vX.Y.Z` release here, runs on `macos-15-intel` (`x86_64`):
      - Installs the exact `darwin-x64` Node and pnpm toolchain pinned in upstream `pm/lock.json` via [`scripts/install-hermes-tools.py`](scripts/install-hermes-tools.py).
      - Builds `Hermes.app` (`x86_64`) via [`scripts/build-hermes-desktop.mjs`](scripts/build-hermes-desktop.mjs) with:
@@ -22,7 +22,7 @@ Planned:
      - Publishes `Hermes-<version>-mac-x64.zip`, `.sha256`, and `manifest.json` under tag `hermes-vX.Y.Z`, and updates the rolling `hermes-latest` release asset `hermes-stable-mac-x64.json`.
 
 2. **Local Updater ([`local/hermes-intel-update`](local/hermes-intel-update))**:
-   - Installed via [`local/install.sh`](local/install.sh) to `$HOME/.local/bin/hermes-intel-update` and scheduled hourly by `LaunchAgent` (`com.local.hermes-intel-update`).
+   - Installed via [`local/install.sh`](local/install.sh) to `$HOME/.local/bin/hermes-intel-update` and scheduled every 30 minutes by `LaunchAgent` (`com.local.hermes-intel-update`).
    - Fetches `hermes-stable-mac-x64.json` from `hermes-latest` (with `gh` fallback).
    - Checks whether Hermes is idle (`$HERMES_HOME/.hermes-update-in-progress`, `$HERMES_HOME/gateway_state.json`, and `$HERMES_HOME/gateway.sock` `active-work` probe):
      - If an active chat/cron/delegation turn is running, sends a macOS notification and defers without interrupting work.
