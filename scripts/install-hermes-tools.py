@@ -157,7 +157,7 @@ def install_pnpm(pnpm_spec: dict[str, Any], pnpm_dir: Path, node_dir: Path, tmp_
             raise FileNotFoundError(f"Expected package/ inside {filename}")
 
         dist_dir = pkg_dir / "dist"
-        if dist_dir.is_dir() and not (pkg_dir / "pnpm").exists():
+        if "@pnpm/exe." not in url and dist_dir.is_dir():
             # Launcher package contributes dist/ (bundled node-gyp beside the exe).
             target_dist = stage / "dist"
             shutil.rmtree(target_dist, ignore_errors=True)
@@ -250,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if cache_is_valid(stamp_path, spec, node_dir, pnpm_dir):
         print(f"[install-hermes-tools] cache hit at {tools_dir}")
+        verify_versions(spec, node_dir, pnpm_dir)
     else:
         with tempfile.TemporaryDirectory(prefix="hermes-tools-") as tmp:
             tmp_root = Path(tmp)
@@ -258,6 +259,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[install-hermes-tools] installing pnpm {spec['pnpm']['version']} ({args.platform})...")
             install_pnpm(spec["pnpm"], pnpm_dir, node_dir, tmp_root)
 
+        verify_versions(spec, node_dir, pnpm_dir)
         stamp = {
             "target": spec["target"],
             "node_version": spec["node"]["version"],
@@ -266,8 +268,6 @@ def main(argv: list[str] | None = None) -> int:
             "pnpm_sha256s": [item["sha256"].lower() for item in spec["pnpm"]["artifacts"]],
         }
         stamp_path.write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
-
-    verify_versions(spec, node_dir, pnpm_dir)
 
     if args.github_path is not None:
         args.github_path.parent.mkdir(parents=True, exist_ok=True)
