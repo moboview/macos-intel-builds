@@ -72,12 +72,12 @@ hermes desktop --setup-tcc-identity
 
 1. **Cloud Builder ([`.github/workflows/build-dsh.yml`](.github/workflows/build-dsh.yml))**:
    - Checks `deepseek-ai/deepseek-harness` GitHub releases (`dsh-v*`) every 2 hours (`0 */2 * * *`, or via manual `workflow_dispatch`).
-   - Builds `DeepSeek Harness.app` (`x86_64`) on `macos-15-intel` via [`scripts/build-dsh-desktop.mjs`](scripts/build-dsh-desktop.mjs) using upstream `package:mac:x64:unsigned -- --dir` (official bundle ID `com.deepseek.harness`, bundled `dsh` + Node/Python runtime, verified with upstream `smoke-packaged-runtime.ts --unsigned`).
-   - Publishes `DeepSeek-Harness-<version>-mac-x64.zip`, `.sha256`, and `manifest.json` under `dsh-v<version>`, and updates `dsh-latest-mac-x64.json` under release tag `dsh-latest`.
+   - Builds `DeepSeek Harness.app` (`x86_64`) on `macos-15-intel` via [`scripts/build-dsh-desktop.mjs`](scripts/build-dsh-desktop.mjs) using official client branding (`pnpm run build:official` + `pnpm run release:pack --family dsh`), stages the official Apple-signed & notarized `DSH Computer Use.app` payload from npm `@deepseek-ai/dsh-cua-macos` via upstream `scripts/cua-helper/stage.ts`, embeds a generic `Contents/Resources/app-update.yml` pointing at `dsh-latest`, and verifies the packaged app with upstream `smoke-packaged-runtime.ts --unsigned`.
+   - Publishes `DeepSeek-Harness-<version>-mac-x64.zip`, `.sha256`, and `manifest.json` under `dsh-v<version>`, and updates `dsh-latest-mac-x64.json`, `stable-mac.yml`, and `nightly-mac.yml` under release tag `dsh-latest`.
 
 2. **Local Updater ([`local/dsh-intel-update`](local/dsh-intel-update))**:
    - Installed via [`local/install-dsh.sh`](local/install-dsh.sh) to `$HOME/.local/bin/dsh-intel-update` and scheduled every 2 hours by `LaunchAgent` (`com.local.dsh-intel-update`), while archiving the legacy `com.local.dsh-official-update` plist.
-   - Fetches `dsh-latest-mac-x64.json` from `dsh-latest` (with `gh` fallback).
+   - Fetches `dsh-latest-mac-x64.json` from `dsh-latest` (with `gh` fallback) and tracks version, commit, and asset SHA-256.
    - If `DeepSeek Harness.app` is currently running, sends a macOS notification and defers unless `--force-busy` is passed.
    - Otherwise downloads, verifies SHA-256 and `x86_64` / bundle metadata, clears quarantine, checks outer signature, and atomically updates `/Applications/DeepSeek Harness.app` with rollback backup.
 

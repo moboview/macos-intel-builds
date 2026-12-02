@@ -238,6 +238,7 @@ except Exception:
 cur_ver="none"
 cur_bid="none"
 cur_commit="none"
+cur_sha256="none"
 if [ -d "$APP" ]; then
   cur_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || echo unknown)"
   cur_bid="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist" 2>/dev/null || echo unknown)"
@@ -247,6 +248,8 @@ if [ -d "$APP" ]; then
     if [ "$rec_path" = "$APP" ] && [ "$rec_ver" = "$cur_ver" ]; then
       cur_commit="$(read_json_field "$CACHE/installed.json" commit)"
       cur_commit="${cur_commit:-none}"
+      cur_sha256="$(read_json_field "$CACHE/installed.json" sha256)"
+      cur_sha256="${cur_sha256:-none}"
     fi
   fi
 fi
@@ -255,6 +258,8 @@ need_update=0
 if [ "$FORCE" -eq 1 ] || [ ! -d "$APP" ] || [ "$cur_ver" != "$remote_ver" ] || [ "$cur_bid" != "com.deepseek.harness" ]; then
   need_update=1
 elif [ "$cur_commit" != "none" ] && [ "$cur_commit" != "$remote_commit" ]; then
+  need_update=1
+elif [ "$cur_sha256" != "none" ] && [ "$cur_sha256" != "$remote_sha256" ]; then
   need_update=1
 fi
 
@@ -265,8 +270,8 @@ fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
   echo "App path:       $APP"
-  echo "Local app:      version=$cur_ver commit=${cur_commit:0:12} bundleId=$cur_bid running=$is_running"
-  echo "Intel CI feed:  version=$remote_ver tag=$remote_tag commit=${remote_commit:0:12}"
+  echo "Local app:      version=$cur_ver commit=${cur_commit:0:12} sha256=${cur_sha256:0:12} bundleId=$cur_bid running=$is_running"
+  echo "Intel CI feed:  version=$remote_ver tag=$remote_tag commit=${remote_commit:0:12} sha256=${remote_sha256:0:12}"
   echo "Upstream latest: ${upstream_latest:-unavailable}"
   echo "Update due:     $need_update"
   exit 0

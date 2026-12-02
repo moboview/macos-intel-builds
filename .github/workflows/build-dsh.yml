@@ -186,6 +186,9 @@ jobs:
           PNPM_CONFIG_STORE_DIR: ${{ runner.temp }}/dsh-desktop-package-cache/workspace-pnpm-store
         run: pnpm --dir upstream install --frozen-lockfile
 
+      - name: Run build script self-test
+        run: node scripts/build-dsh-desktop.mjs --self-test
+
       - name: Build DeepSeek Harness Desktop (macOS Intel x64)
         run: |
           node scripts/build-dsh-desktop.mjs \
@@ -214,7 +217,10 @@ jobs:
           - **Version**: \`${VERSION}\`
           - **Upstream tag**: [\`${UPSTREAM_TAG}\`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/${UPSTREAM_TAG})
           - **Upstream commit**: \`${COMMIT_SHA}\`
-          - **Architecture**: \`x86_64\` (unsigned CI artifact; local updater clears quarantine and verifies signature)
+          - **Client profile**: Official (\`DeepSeek Harness\` branding via \`build:official\`)
+          - **CUA helper**: Staged official Apple-signed & notarized \`DSH Computer Use.app\` (\`darwin-x64\` / \`darwin-arm64\`)
+          - **Updater feed**: Generic \`app-update.yml\` bundled (\`stable-mac.yml\` / \`nightly-mac.yml\` on \`dsh-latest\`)
+          - **Architecture**: \`x86_64\` (ad-hoc outer signature; local updater clears quarantine and verifies signatures)
           - **SHA-256** (\`${ASSET}\`): \`${SHA256}\`
           EOF
 
@@ -250,6 +256,10 @@ jobs:
           if ! gh release view dsh-latest >/dev/null 2>&1; then
             gh release create dsh-latest \
               --title "DeepSeek Harness Intel x64 (Latest Feed)" \
-              --notes "Rolling feed pointer for macOS Intel x64 DeepSeek Harness builds."
+              --notes "Rolling feed pointer and electron-updater metadata for macOS Intel x64 DeepSeek Harness builds."
           fi
-          gh release upload dsh-latest dist-release/dsh-latest-mac-x64.json --clobber
+          gh release upload dsh-latest \
+            dist-release/dsh-latest-mac-x64.json \
+            dist-release/stable-mac.yml \
+            dist-release/nightly-mac.yml \
+            --clobber
