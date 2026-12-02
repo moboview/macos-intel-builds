@@ -51,7 +51,7 @@ done
 mkdir -p "$CACHE"
 touch "$LOG" 2>/dev/null || true
 STDOUT_IS_LOG=0
-if [ "$(/usr/bin/stat -f '%d:%i' /dev/fd/1 2>/dev/null || true)" = "$(/usr/bin/stat -f '%d:%i' "$LOG" 2>/dev/null || echo none)" ]; then
+if /usr/bin/python3 -c 'import os, sys; a, b = os.fstat(1), os.stat(sys.argv[1]); sys.exit(0 if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else 1)' "$LOG" 2>/dev/null; then
   STDOUT_IS_LOG=1
 fi
 
