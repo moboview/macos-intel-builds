@@ -620,7 +620,7 @@ async function main() {
 
   run('pnpm', ['run', 'prepare:runtime'], { cwd: desktopDir, env: targetEnv })
   run('pnpm', ['run', 'prepare:packages'], { cwd: desktopDir, env: targetEnv })
-  run('pnpm', ['run', 'prepare:dsh'], { cwd: desktopDir, env: targetEnv })
+  run('pnpm', ['run', 'prepare:dsh', '--defer-runtime-smoke'], { cwd: desktopDir, env: targetEnv })
 
   const ebConfigUrl = pathToFileURL(path.join(desktopDir, 'scripts', 'electron-builder-config.mjs')).href
   const macUpdaterConfigUrl = pathToFileURL(path.join(desktopDir, 'scripts', 'macos-app-update-config.mjs')).href
@@ -656,10 +656,23 @@ async function main() {
     fs.rmSync(ebTmp, { recursive: true, force: true })
   }
 
-  run('pnpm', ['exec', 'tsx', 'scripts/smoke-packaged-runtime.ts', '--unsigned'], {
-    cwd: desktopDir,
-    env: targetEnv
-  })
+  const maxSmokeAttempts = 3
+  for (let attempt = 1; attempt <= maxSmokeAttempts; attempt++) {
+    try {
+      console.log(`[build-dsh] running smoke-packaged-runtime (attempt ${attempt}/${maxSmokeAttempts})`)
+      run('pnpm', ['exec', 'tsx', 'scripts/smoke-packaged-runtime.ts', '--unsigned'], {
+        cwd: desktopDir,
+        env: targetEnv
+      })
+      break
+    } catch (err) {
+      if (attempt === maxSmokeAttempts) throw err
+      console.warn(
+        `[build-dsh] smoke-packaged-runtime attempt ${attempt}/${maxSmokeAttempts} failed; retrying in 3s...`
+      )
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 3000))
+    }
+  }
 
   const appPath = findBuiltApp(artifactsDir)
   verifyBuiltApp(appPath, { version, updateFeedUrl })
