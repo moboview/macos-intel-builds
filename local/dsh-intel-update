@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+# DeepSeek Harness Desktop (macOS Intel x64) auto-updater via GitHub Releases.
+# Fetches the CI-built x86_64 DeepSeek Harness.app zip, verifies SHA-256, defers
+# cleanly if DeepSeek Harness.app is currently running (unless --force-busy),
+# verifies signature, swaps /Applications/DeepSeek Harness.app atomically, and
+# logs without duplicating launchd lines.
+set -uo pipefail
+
+APP="${DSH_APP_PATH:-/Applications/DeepSeek Harness.app}"
+DSH_INTEL_REPO="${DSH_INTEL_REPO:-moboview/macos-intel-builds}"
+DSH_UPSTREAM_REPO="${DSH_UPSTREAM_REPO:-deepseek-ai/deepseek-harness}"
+FEED_ASSET="dsh-latest-mac-x64.json"
+FEED_URL="${DSH_INTEL_FEED_URL:-https://github.com/${DSH_INTEL_REPO}/releases/download/dsh-latest/${FEED_ASSET}}"
+UPSTREAM_RELEASES_API="${DSH_UPSTREAM_RELEASES_API:-https://api.github.com/repos/${DSH_UPSTREAM_REPO}/releases?per_page=10}"
+CACHE="${DSH_INTEL_CACHE:-$HOME/Library/Caches/dsh-intel-update}"
+LOG="${DSH_INTEL_LOG:-$HOME/.dsh-intel-update.log}"
+
+export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$HOME/.local/opt/node-current/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+
+CHECK_ONLY=0
+FORCE=0
+FORCE_BUSY=0
+
+usage() {
+  cat <<'EOF'
+Usage: dsh-intel-update [options]
+
+Options:
+  --check       Check remote Intel release feed vs local DeepSeek Harness.app
+  --force       Reinstall even when local version/commit matches remote manifest
+  --force-busy  Proceed and restart even if DeepSeek Harness.app is currently running
+  -h, --help    Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check) CHECK_ONLY=1; shift ;;
+    --force) FORCE=1; shift ;;
+    --force-busy) FORCE_BUSY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+mkdir -p "$CACHE"
+touch "$LOG" 2>/dev/null || true
+STDOUT_IS_LOG=0
+if /usr/bin/python3 -c 'import os, sys; a, b = os.fstat(1), os.stat(sys.argv[1]); sys.exit(0 if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else 1)' "$LOG" 2>/dev/null; then
+  STDOUT_IS_LOG=1
+fi
+
+log() {
+  if [ "$STDOUT_IS_LOG" -eq 1 ]; then
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+  else
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+  fi
+}
+
+notify_macos() {
+  local title="$1"
+  local body="$2"
+  /usr/bin/osascript - "$title" "$body" >/dev/null 2>&1 <<'APPLESCRIPT' || true
+on run argv
+  display notification (item 2 of argv) with title (item 1 of argv)
+end run
+APPLESCRIPT
+}
+
+LOCKDIR="$CACHE/run.lock"
+LOCK_OWNED=0
+
+cleanup() {
+  if [ "$LOCK_OWNED" -eq 1 ] && [ -d "$LOCKDIR" ]; then
+    local owner=""
+    owner="$(cat "$LOCKDIR/pid" 2>/dev/null || true)"
+    if [ "$owner" = "$$" ]; then
+      rm -rf "$LOCKDIR"
+    fi
+  fi
+}
+trap cleanup EXIT
+
+acquire_lock() {
+  if mkdir "$LOCKDIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCKDIR/pid"
+    LOCK_OWNED=1
+    return 0
+  fi
+  local existing_pid=""
+  existing_pid="$(cat "$LOCKDIR/pid" 2>/dev/null || true)"
+  if [ -n "$existing_pid" ] && kill -0 "$existing_pid" 2>/dev/null; then
+    log "已有另一实例 (pid $existing_pid) 正在运行，跳过"
+    return 1
+  fi
+  rm -rf "$LOCKDIR"
+  if mkdir "$LOCKDIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCKDIR/pid"
+    LOCK_OWNED=1
+    return 0
+  fi
+  log "无法获取运行锁 $LOCKDIR，跳过"
+  return 1
+}
+
+fetch_manifest() {
+  local dest="$1"
+  if curl -fsSL --max-time 30 -o "$dest" "$FEED_URL" 2>/dev/null; then
+    return 0
+  fi
+  if command -v gh >/dev/null 2>&1; then
+    if gh release download dsh-latest -R "$DSH_INTEL_REPO" -p "$FEED_ASSET" -O "$dest" --clobber >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+download_release_asset() {
+  local url="$1"
+  local release_tag="$2"
+  local asset="$3"
+  local dest="$4"
+  if curl -fL --retry 3 --max-time 900 -o "$dest" "$url"; then
+    return 0
+  fi
+  if command -v gh >/dev/null 2>&1; then
+    if gh release download "$release_tag" -R "$DSH_INTEL_REPO" -p "$asset" -O "$dest" --clobber >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+read_json_field() {
+  local file="$1"
+  local field="$2"
+  /usr/bin/python3 - "$file" "$field" <<'PY'
+import json, sys
+try:
+    data = json.loads(open(sys.argv[1], encoding="utf-8-sig").read())
+    val = data.get(sys.argv[2])
+    if val is not None:
+        sys.stdout.write(str(val))
+except Exception:
+    pass
+PY
+}
+
+write_installed_record() {
+  local version="$1"
+  local tag="$2"
+  local commit="$3"
+  local sha256="$4"
+  /usr/bin/python3 - "$CACHE/installed.json" "$APP" "$version" "$tag" "$commit" "$sha256" <<'PY'
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+record_path = Path(sys.argv[1])
+payload = {
+    "app_path": sys.argv[2],
+    "version": sys.argv[3],
+    "tag": sys.argv[4],
+    "commit": sys.argv[5],
+    "sha256": sys.argv[6],
+    "installed_at": datetime.now(timezone.utc).isoformat(),
+}
+tmp = record_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+tmp.replace(record_path)
+PY
+}
+
+verify_or_outer_sign_app() {
+  local target_app="$1"
+  /usr/bin/xattr -dr com.apple.quarantine "$target_app" 2>/dev/null || true
+  if /usr/bin/codesign --verify "$target_app" >/dev/null 2>&1; then
+    log "外层签名校验通过 ($target_app)"
+    return 0
+  fi
+  log "外层签名未通过或缺失，执行外层 ad-hoc 签名（不改动内置 runtime）"
+  if /usr/bin/codesign --force --sign - --timestamp=none --options runtime \
+       --requirements '=designated => identifier "com.deepseek.harness"' "$target_app" >/dev/null 2>&1 \
+     && /usr/bin/codesign --verify "$target_app" >/dev/null 2>&1; then
+    log "外层 ad-hoc 签名校验通过 ($target_app)"
+    return 0
+  fi
+  if /usr/bin/codesign --force --sign - --timestamp=none "$target_app" >/dev/null 2>&1 \
+     && /usr/bin/codesign --verify "$target_app" >/dev/null 2>&1; then
+    log "基础外层 ad-hoc 签名校验通过 ($target_app)"
+    return 0
+  fi
+  return 1
+}
+
+if [ "$CHECK_ONLY" -eq 0 ]; then
+  acquire_lock || exit 0
+fi
+
+manifest="$CACHE/$FEED_ASSET"
+if ! fetch_manifest "$manifest"; then
+  log "拉取 DSH Intel feed 失败：$FEED_URL"
+  exit 0
+fi
+
+remote_ver="$(read_json_field "$manifest" version)"
+remote_tag="$(read_json_field "$manifest" upstream_tag)"
+remote_release_tag="$(read_json_field "$manifest" release_tag)"
+remote_commit="$(read_json_field "$manifest" commit)"
+remote_asset="$(read_json_field "$manifest" asset)"
+remote_url="$(read_json_field "$manifest" download_url)"
+remote_sha256="$(read_json_field "$manifest" sha256)"
+
+if [ -z "$remote_ver" ] || [ -z "$remote_commit" ] || [ -z "$remote_url" ] || [ -z "$remote_sha256" ]; then
+  log "DSH feed JSON 字段缺失，跳过"
+  exit 0
+fi
+remote_release_tag="${remote_release_tag:-${remote_tag:-dsh-v${remote_ver}}}"
+
+upstream_latest=""
+upstream_latest="$(curl -fsSL --max-time 15 "$UPSTREAM_RELEASES_API" 2>/dev/null | /usr/bin/python3 -c '
+import json, re, sys
+pat = re.compile(r"^dsh-v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+try:
+    rels = json.load(sys.stdin)
+    for r in rels:
+        tag = r.get("tag_name") or ""
+        if not r.get("draft") and pat.fullmatch(tag):
+            print(tag)
+            break
+except Exception:
+    pass
+' || true)"
+
+cur_ver="none"
+cur_bid="none"
+cur_commit="none"
+if [ -d "$APP" ]; then
+  cur_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || echo unknown)"
+  cur_bid="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist" 2>/dev/null || echo unknown)"
+  if [ -f "$CACHE/installed.json" ]; then
+    rec_path="$(read_json_field "$CACHE/installed.json" app_path)"
+    rec_ver="$(read_json_field "$CACHE/installed.json" version)"
+    if [ "$rec_path" = "$APP" ] && [ "$rec_ver" = "$cur_ver" ]; then
+      cur_commit="$(read_json_field "$CACHE/installed.json" commit)"
+      cur_commit="${cur_commit:-none}"
+    fi
+  fi
+fi
+
+need_update=0
+if [ "$FORCE" -eq 1 ] || [ ! -d "$APP" ] || [ "$cur_ver" != "$remote_ver" ] || [ "$cur_bid" != "com.deepseek.harness" ]; then
+  need_update=1
+elif [ "$cur_commit" != "none" ] && [ "$cur_commit" != "$remote_commit" ]; then
+  need_update=1
+fi
+
+is_running=0
+if /usr/bin/pgrep -f "^${APP}/Contents/" >/dev/null 2>&1; then
+  is_running=1
+fi
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+  echo "App path:       $APP"
+  echo "Local app:      version=$cur_ver commit=${cur_commit:0:12} bundleId=$cur_bid running=$is_running"
+  echo "Intel CI feed:  version=$remote_ver tag=$remote_tag commit=${remote_commit:0:12}"
+  echo "Upstream latest: ${upstream_latest:-unavailable}"
+  echo "Update due:     $need_update"
+  exit 0
+fi
+
+if [ -n "$upstream_latest" ] && [ "$upstream_latest" != "$remote_tag" ]; then
+  log "提示：上游已发布 $upstream_latest，Intel 构建源当前为 ${remote_tag:-$remote_ver}（等待 CI 编译）"
+fi
+
+if [ "$need_update" -eq 0 ]; then
+  log "已是最新：DeepSeek Harness ${cur_ver} (${cur_commit:0:12})"
+  exit 0
+fi
+
+if [ "$is_running" -eq 1 ] && [ "$FORCE_BUSY" -eq 0 ]; then
+  log "推迟更新：DeepSeek Harness.app 正在运行中（跳过以避免打断会话；如需强制安装请传 --force-busy）"
+  stamp="$CACHE/notified-busy-$(printf '%s' "$remote_ver-$remote_commit" | tr -c 'A-Za-z0-9.-' '_')"
+  if [ ! -f "$stamp" ]; then
+    notify_macos "DeepSeek Harness 更新就绪 ($remote_ver)" "检测到应用正在运行，已推迟自动安装；退出应用后会自动更新，或运行 dsh-intel-update --force-busy"
+    : > "$stamp"
+  fi
+  exit 0
+fi
+
+zip="$CACHE/$remote_asset"
+log "准备安装/更新 DeepSeek Harness.app: $cur_ver (${cur_commit:0:12}) -> $remote_ver (${remote_commit:0:12})"
+if ! download_release_asset "$remote_url" "$remote_release_tag" "$remote_asset" "$zip"; then
+  log "下载失败：$remote_url"
+  exit 1
+fi
+
+actual_sha256="$(/usr/bin/shasum -a 256 "$zip" | awk '{print $1}')"
+if [ "$actual_sha256" != "$remote_sha256" ]; then
+  log "SHA-256 校验失败：期望 $remote_sha256，实际 $actual_sha256"
+  rm -f "$zip"
+  exit 1
+fi
+log "SHA-256 校验通过：$actual_sha256"
+
+stage="$CACHE/stage"
+rm -rf "$stage"
+mkdir -p "$stage"
+if ! /usr/bin/ditto -x -k "$zip" "$stage"; then
+  log "解包失败：$zip"
+  rm -rf "$stage" "$zip"
+  exit 1
+fi
+
+newapp="$(/usr/bin/find "$stage" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+if [ -z "${newapp:-}" ] || [ ! -d "$newapp" ]; then
+  log "压缩包内未找到 .app"
+  rm -rf "$stage" "$zip"
+  exit 1
+fi
+
+staged_arch="$(/usr/bin/file "$newapp/Contents/MacOS/DeepSeek Harness" 2>/dev/null || true)"
+staged_bid="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$newapp/Contents/Info.plist" 2>/dev/null || true)"
+staged_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$newapp/Contents/Info.plist" 2>/dev/null || true)"
+case "$staged_arch" in
+  *x86_64*) ;;
+  *) log "构建产物架构校验失败：$staged_arch"; rm -rf "$stage" "$zip"; exit 1 ;;
+esac
+if [ "$staged_bid" != "com.deepseek.harness" ] || [ "$staged_ver" != "$remote_ver" ]; then
+  log "构建产物元数据不匹配：bid=$staged_bid ver=$staged_ver (expected com.deepseek.harness / $remote_ver)"
+  rm -rf "$stage" "$zip"
+  exit 1
+fi
+
+if ! verify_or_outer_sign_app "$newapp"; then
+  log "签名校验失败，保留现有环境"
+  rm -rf "$stage" "$zip"
+  exit 1
+fi
+
+WAS_RUNNING=0
+if /usr/bin/pgrep -f "^${APP}/Contents/" >/dev/null 2>&1; then
+  WAS_RUNNING=1
+  log "正在平滑退出运行中的 DeepSeek Harness.app..."
+  /usr/bin/osascript -e 'tell application id "com.deepseek.harness" to quit' >/dev/null 2>&1 || true
+  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    /usr/bin/pgrep -f "^${APP}/Contents/" >/dev/null 2>&1 || break
+    sleep 1
+  done
+  if /usr/bin/pgrep -f "^${APP}/Contents/" >/dev/null 2>&1; then
+    /usr/bin/pkill -f "^${APP}/Contents/MacOS/DeepSeek Harness" >/dev/null 2>&1 || true
+    sleep 2
+  fi
+fi
+
+app_parent="$(dirname "$APP")"
+app_base="$(basename "$APP")"
+bak="$app_parent/.${app_base}.bak-$(date +%Y%m%d-%H%M%S)"
+if [ -d "$APP" ]; then
+  if ! /bin/mv "$APP" "$bak"; then
+    log "备份旧版失败：$APP -> $bak"
+    rm -rf "$stage" "$zip"
+    exit 1
+  fi
+  log "已备份旧版到 $bak"
+fi
+
+if ! /bin/mv "$newapp" "$APP" 2>/dev/null; then
+  if ! /usr/bin/ditto "$newapp" "$APP"; then
+    log "替换失败，正在回滚"
+    rm -rf "$APP"
+    [ -d "$bak" ] && /bin/mv "$bak" "$APP" || true
+    rm -rf "$stage" "$zip"
+    exit 1
+  fi
+fi
+
+/usr/bin/xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+rm -rf "$stage" "$zip"
+
+# Prune older backups, keeping only the most recent 1.
+ls -1dt "$app_parent/.${app_base}.bak-"* 2>/dev/null | tail -n +2 | while IFS= read -r old_bak; do
+  [ -n "$old_bak" ] && rm -rf "$old_bak"
+done
+
+write_installed_record "$remote_ver" "$remote_tag" "$remote_commit" "$remote_sha256"
+
+if [ "$WAS_RUNNING" -eq 1 ]; then
+  log "重新启动 $APP"
+  /usr/bin/open -a "$APP" || log "警告：重新启动 $APP 失败"
+fi
+
+rm -f "$CACHE"/notified-busy-* 2>/dev/null || true
+notify_macos "DeepSeek Harness 更新完成" "已同步至 Intel x64 v${remote_ver}"
+log "更新完成：DeepSeek Harness v${remote_ver} (${remote_commit:0:12})"

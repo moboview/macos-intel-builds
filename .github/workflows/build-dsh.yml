@@ -1,0 +1,255 @@
+name: Build DeepSeek Harness Desktop (macOS Intel x64)
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream deepseek-ai/deepseek-harness tag (e.g. dsh-v0.2.3-alpha.3; blank = latest GitHub release)'
+        required: false
+        default: ''
+        type: string
+      force:
+        description: 'Rebuild and overwrite release assets even if already published'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-dsh
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      commit_sha: ${{ steps.resolve.outputs.commit_sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      is_latest: ${{ steps.resolve.outputs.is_latest }}
+    steps:
+      - name: Check upstream release and existing Intel build
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          INPUT_FORCE: ${{ inputs.force == true && 'true' || 'false' }}
+          SELF_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          UPSTREAM = "deepseek-ai/deepseek-harness"
+          TAG_RE = re.compile(r"^dsh-v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$")
+          SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+          TOKEN = os.environ.get("GH_TOKEN", "")
+
+          def api_get(path: str, allow_404: bool = False):
+              url = f"https://api.github.com/{path.lstrip('/')}"
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "macos-intel-builds/1.0",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+              if TOKEN:
+                  headers["Authorization"] = f"Bearer {TOKEN}"
+              req = urllib.request.Request(url, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  if allow_404 and exc.code == 404:
+                      return None
+                  body = exc.read().decode("utf-8", errors="replace")
+                  raise RuntimeError(f"GitHub API GET {url} failed ({exc.code}): {body}") from exc
+
+          releases = api_get(f"repos/{UPSTREAM}/releases?per_page=30")
+          latest_rel = next(
+              (r for r in releases if not r.get("draft") and TAG_RE.fullmatch(r.get("tag_name") or "")),
+              None,
+          )
+          if not latest_rel:
+              raise RuntimeError(f"No matching non-draft dsh-v* release found in {UPSTREAM}")
+          latest_tag = latest_rel["tag_name"]
+
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          if input_tag:
+              encoded_tag = urllib.parse.quote(input_tag, safe="")
+              target_rel = api_get(f"repos/{UPSTREAM}/releases/tags/{encoded_tag}")
+              if target_rel.get("draft"):
+                  raise RuntimeError(f"Target release {target_rel.get('tag_name')} is draft")
+          else:
+              target_rel = latest_rel
+
+          upstream_tag = target_rel["tag_name"]
+          match = TAG_RE.fullmatch(upstream_tag)
+          if not match:
+              raise RuntimeError(f"Unsupported upstream tag format: {upstream_tag!r} (expected dsh-vX.Y.Z[-suffix])")
+
+          version = match.group(1)
+          encoded_upstream = urllib.parse.quote(upstream_tag, safe="")
+          commit_obj = api_get(f"repos/{UPSTREAM}/commits/{encoded_upstream}")
+          commit_sha = commit_obj["sha"].lower()
+          if not SHA_RE.fullmatch(commit_sha):
+              raise RuntimeError(f"Invalid commit SHA resolved for {upstream_tag}: {commit_sha!r}")
+
+          release_tag = upstream_tag
+          asset_name = f"DeepSeek-Harness-{version}-mac-x64.zip"
+          is_latest = (upstream_tag == latest_tag)
+
+          existing = api_get(f"repos/{os.environ['SELF_REPO']}/releases/tags/{release_tag}", allow_404=True)
+          already_published = False
+          if existing and isinstance(existing.get("assets"), list):
+              already_published = any(a.get("name") == asset_name for a in existing["assets"])
+
+          force = os.environ.get("INPUT_FORCE") == "true"
+          should_build = force or not already_published
+
+          print(
+              f"upstream_tag={upstream_tag} version={version} commit={commit_sha} "
+              f"is_latest={is_latest} already_published={already_published} "
+              f"force={force} should_build={should_build}"
+          )
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"should_build={'true' if should_build else 'false'}\n")
+              fh.write(f"upstream_tag={upstream_tag}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"commit_sha={commit_sha}\n")
+              fh.write(f"release_tag={release_tag}\n")
+              fh.write(f"is_latest={'true' if is_latest else 'false'}\n")
+          PY
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - name: Assert Intel x86_64 runner
+        run: |
+          arch="$(uname -m)"
+          echo "Runner arch: $arch"
+          test "$arch" = "x86_64"
+
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream DeepSeek Harness (${{ needs.check.outputs.upstream_tag }})
+        uses: actions/checkout@v4
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: ${{ needs.check.outputs.upstream_tag }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Verify upstream commit matches API
+        run: |
+          actual="$(git -C upstream rev-parse HEAD)"
+          echo "Upstream HEAD: $actual"
+          test "$actual" = "${{ needs.check.outputs.commit_sha }}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: upstream/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+
+      - name: Cache DeepSeek Harness package caches (darwin-x64)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dsh-desktop-package-cache
+          key: dsh-pkg-cache-x64-${{ hashFiles('upstream/scripts/primary-runtime/lock.json', 'upstream/pnpm-lock.yaml') }}
+          restore-keys: |
+            dsh-pkg-cache-x64-
+
+      - name: Install upstream workspace dependencies
+        env:
+          CI: '1'
+          DSH_TELEMETRY_DISABLED: '1'
+          PNPM_CONFIG_STORE_DIR: ${{ runner.temp }}/dsh-desktop-package-cache/workspace-pnpm-store
+        run: pnpm --dir upstream install --frozen-lockfile
+
+      - name: Build DeepSeek Harness Desktop (macOS Intel x64)
+        run: |
+          node scripts/build-dsh-desktop.mjs \
+            --upstream upstream \
+            --tag "${{ needs.check.outputs.upstream_tag }}" \
+            --commit "${{ needs.check.outputs.commit_sha }}" \
+            --version "${{ needs.check.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --release-tag "${{ needs.check.outputs.release_tag }}" \
+            --cache-dir "${{ runner.temp }}/dsh-desktop-package-cache" \
+            --out-dir dist-release
+
+      - name: Publish versioned GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          COMMIT_SHA: ${{ needs.check.outputs.commit_sha }}
+        run: |
+          ASSET="DeepSeek-Harness-${VERSION}-mac-x64.zip"
+          SHA256="$(awk '{print $1}' "dist-release/${ASSET}.sha256")"
+          cat > dist-release/RELEASE_NOTES.md <<EOF
+          Unofficial macOS Intel (\`x86_64\`) desktop build for **deepseek-ai/deepseek-harness** \`${UPSTREAM_TAG}\`.
+
+          - **Version**: \`${VERSION}\`
+          - **Upstream tag**: [\`${UPSTREAM_TAG}\`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/${UPSTREAM_TAG})
+          - **Upstream commit**: \`${COMMIT_SHA}\`
+          - **Architecture**: \`x86_64\` (unsigned CI artifact; local updater clears quarantine and verifies signature)
+          - **SHA-256** (\`${ASSET}\`): \`${SHA256}\`
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "dist-release/${ASSET}" \
+              "dist-release/${ASSET}.sha256" \
+              "dist-release/manifest.json" \
+              --clobber
+            gh release edit "$RELEASE_TAG" \
+              --title "DeepSeek Harness ${VERSION} (macOS Intel x64)" \
+              --notes-file dist-release/RELEASE_NOTES.md
+          else
+            extra_flags=()
+            case "$VERSION" in
+              *-*) extra_flags+=(--prerelease) ;;
+            esac
+            gh release create "$RELEASE_TAG" \
+              "dist-release/${ASSET}" \
+              "dist-release/${ASSET}.sha256" \
+              "dist-release/manifest.json" \
+              "${extra_flags[@]}" \
+              --title "DeepSeek Harness ${VERSION} (macOS Intel x64)" \
+              --notes-file dist-release/RELEASE_NOTES.md
+          fi
+
+      - name: Update rolling dsh-latest feed
+        if: needs.check.outputs.is_latest == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp dist-release/manifest.json dist-release/dsh-latest-mac-x64.json
+          if ! gh release view dsh-latest >/dev/null 2>&1; then
+            gh release create dsh-latest \
+              --title "DeepSeek Harness Intel x64 (Latest Feed)" \
+              --notes "Rolling feed pointer for macOS Intel x64 DeepSeek Harness builds."
+          fi
+          gh release upload dsh-latest dist-release/dsh-latest-mac-x64.json --clobber
