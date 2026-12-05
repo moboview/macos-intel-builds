@@ -141,7 +141,7 @@ acquire_lock() {
     LOCK_OWNED=1
     return 0
   fi
-  log "无法获取运行锁 $LOCKDIR，跳过"
+  log "无法获取运行锁 ${LOCKDIR}，跳过"
   return 1
 }
 
@@ -758,7 +758,7 @@ fi
 
 upstream_ref_label="${remote_tag:-${remote_commit:0:12}}"
 if [ -n "$upstream_latest" ] && [ "$upstream_latest" != "$upstream_ref_label" ] && [ "$app_ahead" -eq 0 ]; then
-  log "提示：上游（${CHANNEL}）已发布 $upstream_latest，Intel 构建源当前为 ${upstream_ref_label:-$remote_ver}（等待 CI 编译）"
+  log "提示：上游（${CHANNEL}）已发布 ${upstream_latest}，Intel 构建源当前为 ${upstream_ref_label:-$remote_ver}（等待 CI 编译）"
 fi
 
 if [ "$need_app_update" -eq 0 ] && [ "$need_repo_update" -eq 0 ]; then
@@ -792,7 +792,7 @@ if [ "$need_app_update" -eq 1 ]; then
 
   actual_sha256="$(/usr/bin/shasum -a 256 "$zip" | awk '{print $1}')"
   if [ "$actual_sha256" != "$remote_sha256" ]; then
-    log "SHA-256 校验失败：期望 $remote_sha256，实际 $actual_sha256"
+    log "SHA-256 校验失败：期望 ${remote_sha256}，实际 ${actual_sha256}"
     rm -f "$zip"
     exit 1
   fi
