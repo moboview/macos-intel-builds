@@ -595,7 +595,7 @@ async function main() {
 
   await stageOfficialCuaHelper(upstream, version, buildEnv)
 
-  run('pnpm', ['run', 'build:official'], { cwd: upstream, env: buildEnv })
+  run('pnpm', ['run', 'build:official'], { cwd: upstream, env: { ...buildEnv, DSH_SKIP_CUA_HELPER_BUILD: '1' } })
   run('pnpm', ['run', 'build:native', '--arch', 'x64'], { cwd: desktopDir, env: buildEnv })
   run('pnpm', ['run', 'release:pack', '--family', 'dsh', '--out', packedDsh, '--concurrency', '4'], {
     cwd: upstream,
